@@ -37,7 +37,7 @@ import configparser
 
 APP_NAME = "Kat"
 APP_AUTHOR = "L0lik"
-APP_VERSION = "1.6.2"  # менять при каждом обновлении + запись в CHANGELOG.md
+APP_VERSION = "1.6.3"  # менять при каждом обновлении + запись в CHANGELOG.md
 OLD_APP_NAMES = ("Голосовой переводчик",)  # прежние названия — их ярлыки заменяем новыми
 # FROZEN — запущены как Kat.exe из установщика (PyInstaller), а не как translator.py
 FROZEN = bool(getattr(sys, "frozen", False))
@@ -1414,6 +1414,52 @@ def get_font(px, bold):
     return _font_cache[key]
 
 
+_glyph_cache = {}
+
+
+def _has_glyph(font, ch):
+    """Есть ли буква в шрифте: у отсутствующей рисуется тот же «квадратик», что и у
+    заведомо несуществующего символа. ✓ ⚠ ⬇ в Segoe UI нет — на Windows 10 вместо них
+    в субтитрах были квадратики."""
+    if ch < "԰" or ch.isspace():  # латиница и кириллица есть всегда — не проверяем
+        return True
+    key = (id(font), ch)
+    if key not in _glyph_cache:
+        try:
+            nd = _glyph_cache.setdefault((id(font), None), bytes(font.getmask("\U0010FFFD")))
+            _glyph_cache[key] = bytes(font.getmask(ch)) != nd
+        except Exception:
+            _glyph_cache[key] = True
+    return _glyph_cache[key]
+
+
+def _segments(text, font):
+    """Текст -> [(кусок, шрифт)]: символы, которых нет в шрифте, — из Segoe UI Symbol."""
+    if all(_has_glyph(font, ch) for ch in text):
+        return [(text, font)]
+    from PIL import ImageFont
+    size = getattr(font, "size", 16)
+    key = ("symbol", size)
+    if key not in _font_cache:
+        try:
+            _font_cache[key] = ImageFont.truetype("seguisym.ttf", size)
+        except OSError:
+            _font_cache[key] = None
+    sym = _font_cache[key]
+    out = []
+    for ch in text:
+        f = font if sym is None or _has_glyph(font, ch) or not _has_glyph(sym, ch) else sym
+        if out and out[-1][1] is f:
+            out[-1] = (out[-1][0] + ch, f)
+        else:
+            out.append((ch, f))
+    return out
+
+
+def _text_len(text, font):
+    return sum(f.getlength(s) for s, f in _segments(text, font))
+
+
 def _rgb(hex_color, default=(255, 255, 255)):
     h = str(hex_color).strip().lstrip("#")
     try:
@@ -1428,7 +1474,7 @@ def _wrap(text, font, width):
     lines, cur = [], ""
     for w in text.split(" "):
         t = f"{cur} {w}" if cur else w
-        if not cur or font.getlength(t) <= width:
+        if not cur or _text_len(t, font) <= width:
             cur = t
         else:
             lines.append(cur)
@@ -1436,11 +1482,11 @@ def _wrap(text, font, width):
     lines.append(cur)
     out = []
     for line in lines:
-        while len(line) > 1 and font.getlength(line) > width:
+        while len(line) > 1 and _text_len(line, font) > width:
             lo, hi = 1, len(line)
             while lo < hi:  # сколько букв влезает
                 mid = (lo + hi + 1) // 2
-                if font.getlength(line[:mid]) <= width:
+                if _text_len(line[:mid], font) <= width:
                     lo = mid
                 else:
                     hi = mid - 1
@@ -1474,7 +1520,7 @@ def render_text_image(entries, color, px_per_pt, max_width):
         return round((a + d) * 1.12)
 
     heights = [round(main_px * 0.5) if row is None else line_h(row[1]) for row in rows]
-    text_w = max([row[1].getlength(row[0]) for row in rows if row] + [1])
+    text_w = max([_text_len(row[0], row[1]) for row in rows if row] + [1])
     w, h = int(text_w + 2 * pad_x), int(sum(heights) + 2 * pad_y)
     size = (w + 2 * margin, h + 2 * margin)
     img = Image.new("RGBA", size, (0, 0, 0, 0))
@@ -1508,8 +1554,16 @@ def render_text_image(entries, color, px_per_pt, max_width):
         if row:
             t, font, sub = row
             a = int(255 * text_a * (0.72 if sub else 1.0))
-            d.text((cx, y + rh / 2), t, font=font, anchor="mm", fill=main_rgb + (a,),
-                   stroke_width=stroke, stroke_fill=shade + (a,))
+            segs = _segments(t, font)
+            if len(segs) == 1:
+                d.text((cx, y + rh / 2), t, font=font, anchor="mm", fill=main_rgb + (a,),
+                       stroke_width=stroke, stroke_fill=shade + (a,))
+            else:  # есть символы из запасного шрифта — рисуем кусками слева направо
+                x = cx - _text_len(t, font) / 2
+                for s, f in segs:
+                    d.text((x, y + rh / 2), s, font=f, anchor="lm", fill=main_rgb + (a,),
+                           stroke_width=stroke, stroke_fill=shade + (a,))
+                    x += f.getlength(s)
         y += rh
     # мягкая тень под буквами
     glow = text.split()[3].filter(ImageFilter.GaussianBlur(max(1.0, main_px * 0.07)))
@@ -2112,17 +2166,23 @@ class HistoryWindow:
         except Exception:
             pass
         win.protocol("WM_DELETE_WINDOW", self.close)
-        outer = ttk.Frame(win, padding=(16, 12, 16, 12))
+        # шапка и отступы — как в окне «Настройки», чтобы окна выглядели одинаково
+        outer = ttk.Frame(win, padding=(18, 14, 18, 14))
         outer.pack(fill="both", expand=True)
 
+        from PIL import ImageTk
         top = ttk.Frame(outer)
-        top.pack(fill="x", pady=(0, 10))
-        ttk.Label(top, text="История переводов", font=("Segoe UI Semibold", 15)).pack(side="left")
-        self.count = ttk.Label(top, foreground=UI["muted"])
-        self.count.pack(side="left", padx=(12, 0), pady=(4, 0))
+        top.pack(fill="x", pady=(0, 12))
+        self.logo = ImageTk.PhotoImage(draw_icon(44), master=win)
+        ttk.Label(top, image=self.logo).pack(side="left", padx=(0, 12))
+        titles = ttk.Frame(top)
+        titles.pack(side="left")
+        ttk.Label(titles, text="История переводов", font=("Segoe UI Semibold", 16)).pack(anchor="w")
+        self.count = ttk.Label(titles, foreground=UI["muted"])
+        self.count.pack(anchor="w")
 
         bar = ttk.Frame(outer)
-        bar.pack(fill="x", pady=(0, 8))
+        bar.pack(fill="x", pady=(0, 10))
         self.filter = tk.StringVar(value="Все")
         ttk.Combobox(bar, textvariable=self.filter, values=list(self.FILTERS), state="readonly",
                      width=14).pack(side="left")
@@ -2133,7 +2193,7 @@ class HistoryWindow:
         self.search.trace_add("write", lambda *_: self.refill())
 
         self.foot = ttk.Frame(outer)
-        self.foot.pack(side="bottom", fill="x", pady=(10, 0))
+        self.foot.pack(side="bottom", fill="x", pady=(14, 0))
         box = tk.Frame(outer, bg=UI["box"], highlightthickness=1,
                        highlightbackground=UI["box_border"])
         box.pack(fill="both", expand=True)
@@ -2157,8 +2217,9 @@ class HistoryWindow:
         self.keep = tk.BooleanVar(value=KEEP_HISTORY)
         ttk.Checkbutton(foot, text="Сохранять историю на диск", variable=self.keep,
                         command=self.toggle_keep).pack(side="left")
-        ttk.Button(foot, text="Закрыть", command=self.close).pack(side="right")
-        ttk.Button(foot, text="Очистить", command=self.clear).pack(side="right", padx=8)
+        accent = {"style": "Accent.TButton"} if app.themed else {}
+        ttk.Button(foot, text="Закрыть", width=10, command=self.close, **accent).pack(side="right")
+        ttk.Button(foot, text="Очистить", width=10, command=self.clear).pack(side="right", padx=8)
         ttk.Button(foot, text="Копировать всё", command=self.copy_all).pack(side="right")
 
         self.refill()
@@ -2191,7 +2252,7 @@ class HistoryWindow:
             t.insert("end", it["orig"] + "\n", "orig")
             t.insert("end", it["tr"] + "\n", "tr_me" if it["who"] == "me" else "tr_them")
         else:
-            t.insert("end", it["orig"] + "\n", "tr_them")
+            t.insert("end", it["orig"] + "\n", "tr_me" if it["who"] == "me" else "tr_them")
 
     def refill(self):
         t = self.text
@@ -2206,7 +2267,8 @@ class HistoryWindow:
         t.config(state="disabled")
         t.see("end")
         total = len(self.app.history.items)
-        self.count.config(text=f"{len(items)} из {total}" if len(items) != total else f"{total}")
+        self.count.config(text=f"Показано {len(items)} из {total}" if len(items) != total
+                          else f"Записей: {total}")
 
     def _on_new(self, it):
         def add():
@@ -2224,7 +2286,7 @@ class HistoryWindow:
         t.config(state="disabled")
         if at_end:
             t.see("end")
-        self.count.config(text=str(len(self.app.history.items)))
+        self.count.config(text=f"Записей: {len(self.app.history.items)}")
 
     # --- кнопки ---
     def _copy_selection(self):
@@ -2289,8 +2351,9 @@ def apply_theme(root):
     except Exception as e:
         print(f"[i] Тема оформления недоступна ({e}) — обычный вид окон.")
         return False
-    UI.update(muted="#A09CAD", ok="#7BD88F", err="#FF8A80", box="#26222F",
-              box_fg="#ECEAF2", box_border="#3B3648")
+    # фон и рамка полей с текстом — как у вкладок «Настроек», чтобы окна не отличались
+    UI.update(muted="#A09CAD", ok="#7BD88F", err="#FF8A80", box="#1C1C1C",
+              box_fg="#ECEAF2", box_border="#2F2F2F")
     return True
 
 
@@ -2411,19 +2474,24 @@ class SettingsWindow:
         # --- языки ---
         box = tab("Языки")
         self.NO_EXTRA = "Нет — только английский"
-        self.lang_map = {self.NO_EXTRA: ""}
-        for code in sorted(LANGUAGES, key=LANGUAGES.get):
-            self.lang_map[LANGUAGES[code] + ("  ✓" if lang_downloaded(code) else "")] = code
+        self.NO_TRANSLATE = "Не переводить (только текст)"
+        self.lang_map = {}
+        self._lang_labels()
         current = next((k for k, c in self.lang_map.items() if c == EXTRA_LANG), self.NO_EXTRA)
         ttk.Label(box, text="Ещё один язык собеседников:"
                   ).grid(row=0, column=0, sticky="w", padx=(0, 14), pady=5)
         self.extra_var = tk.StringVar(value=current)
-        ttk.Combobox(box, textvariable=self.extra_var, values=list(self.lang_map), width=28,
-                     state="readonly", height=15).grid(row=0, column=1, sticky="w", pady=5)
-        ttk.Label(box, text="Мою речь (F9) переводить на:"
+        self.extra_box = ttk.Combobox(box, textvariable=self.extra_var, values=list(self.lang_map),
+                                      width=28, state="readonly", height=15)
+        self.extra_box.grid(row=0, column=1, sticky="w", pady=5)
+        self.lang_del = ttk.Button(box, text="Удалить", width=10, command=self.delete_language)
+        self.lang_del.grid(row=0, column=2, sticky="w", padx=(10, 0), pady=5)
+        ttk.Label(box, text=f"Мою речь ({HOTKEY.upper()}) переводить на:"
                   ).grid(row=1, column=0, sticky="w", padx=(0, 14), pady=5)
         self.target_var = tk.StringVar(
-            value=lang_name(TARGET_LANG) if TARGET_LANG == EXTRA_LANG and EXTRA_LANG else "Английский")
+            value=self.NO_TRANSLATE if TARGET_LANG == SOURCE_LANG
+            else lang_name(TARGET_LANG) if TARGET_LANG == EXTRA_LANG and EXTRA_LANG
+            else "Английский")
         self.target_box = ttk.Combobox(box, textvariable=self.target_var, width=28, state="readonly")
         self.target_box.grid(row=1, column=1, sticky="w", pady=5)
         # состояние выбранного языка: скачивается / готов / ошибка
@@ -2434,7 +2502,9 @@ class SettingsWindow:
         self.lang_retry = ttk.Button(stat, text="Повторить", command=self.retry_language)
         hint(box, "✓ — уже скачан. Новый язык скачивается после «Применить» (~700 МБ, один раз),\n"
                   "пока он качается, Kat переводит на английский.\n"
-                  "Перевод с русского и на русский для других языков идёт через английский.", 9,
+                  "Перевод с русского и на русский для других языков идёт через английский.\n"
+                  "«Не переводить» — ваша речь просто записывается текстом (и копируется).\n"
+                  "«Удалить» — стереть скачанный язык с диска (не тот, что сейчас включён).", 9,
              pady=(14, 0))
         self.extra_var.trace_add("write", lambda *_: self._update_targets())
         self._update_targets()
@@ -2444,17 +2514,18 @@ class SettingsWindow:
         ttk.Label(box, text="Распознавание речи", font=("Segoe UI Semibold", 11)
                   ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 6))
         self.whisper_map = {}
-        for key, name, about in WHISPER_MODELS:
-            label = f"{name} — {key}" + ("  ✓" if whisper_downloaded(key) else "")
-            self.whisper_map[label] = (key, about)
+        self._whisper_labels()
         cur = "large-v3-turbo" if MODEL_SIZE == "turbo" else MODEL_SIZE
         current = next((k for k, (v, _) in self.whisper_map.items() if v == cur), None)
         if current is None:  # в settings.ini другая модель (например medium)
             current = f"{cur} (из settings.ini)"
             self.whisper_map[current] = (cur, "модель, указанная в settings.ini")
         self.whisper_var = tk.StringVar(value=current)
-        ttk.Combobox(box, textvariable=self.whisper_var, values=list(self.whisper_map), width=36,
-                     state="readonly").grid(row=1, column=0, columnspan=2, sticky="w", pady=4)
+        self.whisper_box = ttk.Combobox(box, textvariable=self.whisper_var,
+                                        values=list(self.whisper_map), width=36, state="readonly")
+        self.whisper_box.grid(row=1, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Button(box, text="Удалить", width=10, command=self.delete_whisper
+                   ).grid(row=1, column=2, sticky="w", padx=(10, 0), pady=4)
         self.whisper_about = ttk.Label(box, foreground=UI["muted"])
         self.whisper_about.grid(row=2, column=0, columnspan=3, sticky="w")
         self.model_status_label = ttk.Label(box, text="")
@@ -2462,7 +2533,8 @@ class SettingsWindow:
         self.whisper_var.trace_add("write", lambda *_: self.show_model_status())
         self.models_tab_box = box
         hint(box, "✓ — уже скачана. Новая модель скачается после «Применить» и подключится\n"
-                  "без перезапуска Kat (на это время F9 и перевод собеседников ждут).", 19,
+                  "без перезапуска Kat (на это время F9 и перевод собеседников ждут).\n"
+                  "«Удалить» — стереть скачанную модель с диска (не ту, что сейчас работает).", 19,
              pady=(14, 0))
 
         # --- вид ---
@@ -2574,12 +2646,121 @@ class SettingsWindow:
         self.win.lift()
         self.win.focus_force()
 
+    # ---------- галочки «скачано» в списках ----------
+    def _lang_labels(self):
+        self.lang_map.clear()
+        self.lang_map[self.NO_EXTRA] = ""
+        for code in sorted(LANGUAGES, key=LANGUAGES.get):
+            self.lang_map[LANGUAGES[code] + ("  ✓" if lang_downloaded(code) else "")] = code
+
+    def _whisper_labels(self):
+        keep = {k: v for k, v in self.whisper_map.items() if k.endswith("(из settings.ini)")}
+        self.whisper_map.clear()
+        for key, name, about in WHISPER_MODELS:
+            self.whisper_map[f"{name} — {key}" + ("  ✓" if whisper_downloaded(key) else "")] = (key, about)
+        self.whisper_map.update(keep)
+
+    def refresh_lang_marks(self):
+        """Перерисовать ✓ у языков — сразу после скачивания или удаления, а не только
+        при следующем открытии окна."""
+        code = self.lang_map.get(self.extra_var.get(), "")
+        self._lang_labels()
+        self.extra_box.config(values=list(self.lang_map))
+        label = next(k for k, c in self.lang_map.items() if c == code)
+        if label != self.extra_var.get():
+            self._relabel = True  # тот же язык, другая подпись — выбор «моя речь» не трогать
+            try:
+                self.extra_var.set(label)
+            finally:
+                self._relabel = False
+
+    def refresh_whisper_marks(self):
+        key = self.whisper_map.get(self.whisper_var.get(), (None, ""))[0]
+        self._whisper_labels()
+        self.whisper_box.config(values=list(self.whisper_map))
+        label = next((k for k, (v, _) in self.whisper_map.items() if v == key), None)
+        if label and label != self.whisper_var.get():
+            self.whisper_var.set(label)
+
+    # ---------- удаление скачанного ----------
+    def _delete_folders(self, what, folders):
+        from tkinter import messagebox
+        size = sum(os.path.getsize(os.path.join(r, f))
+                   for d in folders for r, _, fs in os.walk(d) for f in fs) / 2**20
+        if not messagebox.askyesno("Настройки", f"Удалить {what} с диска? Освободится "
+                                   f"{size:.0f} МБ.\n\nЕсли понадобится снова — скачается.",
+                                   parent=self.win):
+            return False
+        errors = []
+        for d in folders:
+            try:
+                shutil.rmtree(d)
+                print(f"[модели] удалено: {d}")
+            except OSError as e:
+                errors.append(f"{os.path.basename(d)}: {e}")
+        if errors:
+            messagebox.showwarning("Настройки", "Удалилось не всё:\n\n" + "\n".join(errors),
+                                   parent=self.win)
+        return True
+
+    def delete_language(self):
+        from tkinter import messagebox
+        code = self.lang_map.get(self.extra_var.get(), "")
+        if not code:
+            messagebox.showinfo("Настройки", "Выберите в списке язык, который нужно удалить.",
+                                parent=self.win)
+            return
+        name = lang_name(code)
+        folders = [p for p in (os.path.join(MODELS_DIR, f"quickmt-{d}")
+                               for d in (f"{code}-en", f"en-{code}")) if os.path.isdir(p)]
+        st = self.app.lang_state
+        if not folders:
+            msg = f"{name} не скачан — удалять нечего."
+        elif code == EXTRA_LANG:
+            msg = (f"{name} сейчас включён. Выберите «{self.NO_EXTRA}» или другой язык, "
+                   "нажмите «Применить» — после этого его можно удалить.")
+        elif st and st[0] == code and st[1] == "loading":
+            msg = f"{name} ещё скачивается — удалить можно, когда загрузка закончится."
+        else:
+            msg = None
+        if msg:
+            messagebox.showinfo("Настройки", msg, parent=self.win)
+            return
+        for d in (f"{code}-en", f"en-{code}"):
+            self.app.state["mt"].pop(d, None)
+        if self._delete_folders(f"язык «{name}»", folders):
+            self.refresh_lang_marks()
+            self.show_lang_status()
+
+    def delete_whisper(self):
+        from tkinter import messagebox
+        key = self.whisper_map.get(self.whisper_var.get(), (None, ""))[0]
+        key = "large-v3-turbo" if key == "turbo" else key
+        folder = os.path.join(MODELS_DIR, key) if key else ""
+        if not key or not os.path.isdir(folder):
+            msg = "Эта модель не скачана — удалять нечего."
+        elif key == ("large-v3-turbo" if MODEL_SIZE == "turbo" else MODEL_SIZE):
+            msg = ("Эта модель сейчас работает. Выберите другую, нажмите «Применить» — "
+                   "после этого её можно удалить.")
+        elif self.app.model_state and self.app.model_state[0] == "loading":
+            msg = "Сейчас подключается модель — подождите, пока она загрузится."
+        else:
+            msg = None
+        if msg:
+            messagebox.showinfo("Настройки", msg, parent=self.win)
+            return
+        if self._delete_folders(f"модель «{key}»", [folder]):
+            self.refresh_whisper_marks()
+            self.show_model_status()
+
     def _update_targets(self):
-        """Список «переводить мою речь на»: английский + выбранный доп. язык."""
+        """Список «переводить мою речь на»: английский, выбранный доп. язык, «не переводить»."""
         extra = self.lang_map.get(self.extra_var.get(), "")
-        values = ["Английский"] + ([lang_name(extra)] if extra else [])
+        values = ["Английский"] + ([lang_name(extra)] if extra else []) + [self.NO_TRANSLATE]
         self.target_box.config(values=values)
-        if hasattr(self, "lang_status") and extra and extra != EXTRA_LANG:
+        if getattr(self, "_relabel", False):
+            pass
+        elif hasattr(self, "lang_status") and extra and extra != EXTRA_LANG:
             # выбрали НОВЫЙ язык — скорее всего, на нём и говорить: переводить речь на него.
             # Раньше это был отдельный список, и его не замечали: «скачал японский, а F9
             # переводит на английский». Вернуть английский можно в том же списке.
@@ -2593,6 +2774,7 @@ class SettingsWindow:
         """Строка состояния выбранного языка (её же обновляет App, пока язык качается)."""
         if not self.win.winfo_exists():
             return
+        self.refresh_lang_marks()
         extra = self.lang_map.get(self.extra_var.get(), "")
         self.lang_retry.pack_forget()
         if extra != EXTRA_LANG:  # выбрали, но ещё не применили
@@ -2627,6 +2809,7 @@ class SettingsWindow:
     def show_model_status(self):
         if not self.win.winfo_exists():
             return
+        self.refresh_whisper_marks()
         key, about = self.whisper_map.get(self.whisper_var.get(), (MODEL_SIZE, ""))
         self.whisper_about.config(text=about)
         if key != ("large-v3-turbo" if MODEL_SIZE == "turbo" else MODEL_SIZE):
@@ -2817,7 +3000,9 @@ class SettingsWindow:
                              "ход загрузки будет виден на экране.", parent=self.win):
             extra = EXTRA_LANG  # отказались — язык не меняем
             self.extra_var.set(next(k for k, c in self.lang_map.items() if c == extra))
-        target = "en" if not extra or self.target_var.get() == "Английский" else extra
+        tv = self.target_var.get()
+        target = (SOURCE_LANG if tv == self.NO_TRANSLATE
+                  else "en" if not extra or tv == "Английский" else extra)
         whisper = self.whisper_map.get(self.whisper_var.get(), (MODEL_SIZE, ""))[0]
         if whisper != MODEL_SIZE and not whisper_downloaded(whisper) and not messagebox.askyesno(
                 "Настройки", f"Скачать модель распознавания {whisper}?\n\n"
@@ -2828,7 +3013,8 @@ class SettingsWindow:
         extra_changed = extra != EXTRA_LANG
         print(f"[языки] собеседники: английский"
               + (f" + {lang_name(extra)}" if extra else "")
-              + f"; моя речь (F9) -> {lang_name(target)}")
+              + f"; моя речь (F9) -> "
+              + ("без перевода" if target == SOURCE_LANG else lang_name(target)))
         mic = self.mic_map[self.mic_var.get()]
         out = self.out_map[self.out_var.get()]
         if not app.switch_mic(mic, problems):
@@ -3319,6 +3505,8 @@ class App:
     def my_target(self):
         """Язык перевода моей речи: выбранный, если его модели готовы, иначе английский."""
         t = TARGET_LANG
+        if t == SOURCE_LANG:  # «Не переводить» — только запись речи текстом
+            return t
         if t != "en" and t == EXTRA_LANG and self.has_chain(SOURCE_LANG, t):
             return t
         return "en"
@@ -3470,7 +3658,7 @@ class App:
             if len(audio) < MIN_SECONDS * SAMPLE_RATE or st["paused"]:
                 self.ui_q.put(("hide", "me"))
                 return
-            self.show("me", "Перевожу...")
+            self.show("me", "Распознаю..." if TARGET_LANG == SOURCE_LANG else "Перевожу...")
             save_wav(audio, LAST_WAV)
             audio, peak = self.normalize(audio)
             print(f"[я] {len(audio) / SAMPLE_RATE:.1f} с, громкость {peak:.3f} (last.wav)")
@@ -3483,7 +3671,12 @@ class App:
                 print(f"[я] выбран {lang_name(TARGET_LANG)}, но его модели не загружены "
                       f"(доп. язык: {EXTRA_LANG or 'нет'}, загружено: {sorted(st['mt'])})")
             t0 = time.perf_counter()
-            if SOURCE_LANG != "en" and self.has_chain(SOURCE_LANG, target):
+            if target == SOURCE_LANG:
+                # «Не переводить»: речь просто записывается текстом
+                ru = self.transcribe(audio, SOURCE_LANG, "transcribe")
+                t1 = time.perf_counter()
+                en = ru
+            elif SOURCE_LANG != "en" and self.has_chain(SOURCE_LANG, target):
                 # быстрый путь: Whisper распознаёт один раз, перевод — отдельной моделью
                 # (на дополнительный язык — через английский)
                 ru = self.transcribe(audio, SOURCE_LANG, "transcribe")
@@ -3502,14 +3695,14 @@ class App:
             if not en:
                 self.show("me", "(ничего не расслышал)", 2)
                 return
-            print(f"[я] {ru}\n{en}")
-            sub = ru if SHOW_ORIGINAL else ""
+            print(f"[я] {ru}\n{en}" if target != SOURCE_LANG else f"[я] {ru} (без перевода)")
+            sub = ru if SHOW_ORIGINAL and target != SOURCE_LANG else ""
             if TARGET_LANG != "en" and target == "en":  # выбранный язык ещё качается
                 note = f"⚠ {lang_name(TARGET_LANG)} ещё не готов — пока перевожу на английский"
                 print(f"[я] {note}")
                 sub = f"{sub}\n{note}" if sub else note
             self.show("me", [(en, sub or None)], DISPLAY_SECONDS, TEXT_COLOR)
-            self.history.add("me", SOURCE_LANG, target, ru, en)
+            self.history.add("me", SOURCE_LANG, target, ru, en if target != SOURCE_LANG else "")
             if COPY_TO_CLIPBOARD:
                 self.ui_q.put(("clip", en))
         except Exception as e:
